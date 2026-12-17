@@ -136,13 +136,40 @@ func (wt *watchesForTemplate) addWatchForObject(ctx context.Context, objectRef t
 
 	go func() {
 		for range w.ResultChan() {
-			wt.watchesUtil.watchChan <- event.TypedGenericEvent[client.ObjectKey]{
-				Object: wt.templateKey,
-			}
+			wt.triggerReconcile()
+		}
+
+		// The result channel is closed. Either the watch was stopped by
+		// removeDeletedWatches, which has already forgotten it, or it ended on
+		// its own: the API server closes every watch after its request timeout
+		// (30 to 60 minutes by default) and a watch also ends when the
+		// connection is lost. An ended watch must not stay registered, because
+		// addWatchForObject would then never start a new one and the template
+		// would stop following its object until the controller restarts.
+		wt.mutex.Lock()
+		ended := wt.watches[objectRef] == w
+		if ended {
+			delete(wt.watches, objectRef)
+		}
+		wt.mutex.Unlock()
+
+		// The reconcile starts a new watch and picks up changes that happened
+		// while none was running.
+		if ended {
+			wt.triggerReconcile()
 		}
 	}()
 
 	return objectRef, nil
+}
+
+// triggerReconcile queues a reconcile of the template. It gives up when the
+// controller shuts down, so that watch goroutines do not block on the channel.
+func (wt *watchesForTemplate) triggerReconcile() {
+	select {
+	case wt.watchesUtil.watchChan <- event.TypedGenericEvent[client.ObjectKey]{Object: wt.templateKey}:
+	case <-wt.watchesUtil.watchesCtx.Done():
+	}
 }
 
 func (wt *watchesForTemplate) removeDeletedWatches(ctx context.Context, newRefs map[templatesv1alpha1.ObjectRef]struct{}) {
